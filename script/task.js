@@ -116,13 +116,18 @@ function httpRequest(opts) {
   return new Promise(function (resolve, reject) {
     if (typeof $task !== 'undefined' && $task && typeof $task.fetch === 'function') {
       $task.fetch(opts).then(function (r) {
-        resolve({ status: r.status, headers: r.headers, body: r.body });
+        // QX 的 $task.fetch 用 statusCode；部分环境/兼容层用 status
+        var st = (r.statusCode !== undefined) ? r.statusCode : r.status;
+        resolve({ status: st, headers: r.headers, body: r.body });
       }).catch(reject);
     } else if (typeof $httpClient !== 'undefined' && $httpClient) {
       var fn = (opts.method === 'POST') ? $httpClient.post : $httpClient.get;
       fn(opts, function (err, resp, body) {
         if (err) reject(err);
-        else resolve({ status: resp ? resp.status : 0, headers: resp ? resp.headers : {}, body: body });
+        else {
+          var st2 = resp ? (resp.status !== undefined ? resp.status : resp.statusCode) : 0;
+          resolve({ status: st2, headers: (resp && resp.headers) || {}, body: body });
+        }
       });
     } else {
       reject(new Error('当前环境不支持网络请求'));
