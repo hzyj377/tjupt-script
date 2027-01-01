@@ -8,7 +8,7 @@
 |---|---|---|
 | `script/capture.js` | `script-request-header` | 已登录状态下访问 tjupt.org 任意请求，从请求头抓 Cookie |
 | `script/rewrite.js` | `script-response-body` | 命中登录接口响应，抓取 `Set-Cookie` 存入 `tjupt_cookie` |
-| `script/task.js` | 定时任务 | 登录保活（重试 + TOTP 两步验证）→ 查询当日签到状态 → 汇总通知（未签到时带「点击直达签到页」跳转） |
+| `script/task.js` | 定时任务 | **纯 QX 全自动签到**：登录保活/重登（TOTP）→ 查状态 → 出题并用 `$task.fetch` 的 `bodyBytes` 无损取海报 base64 → 调多模态视觉模型识图选片 → 提交签到 → 汇总通知 |
 
 ## 配置
 
@@ -22,7 +22,7 @@
 ### 2. `[task_local]`
 
 ```
-10 8 * * * https://raw.githubusercontent.com/hzyj377/tjupt-script/main/script/task.js, tag=北洋园PT签到, enabled=true
+10 8 * * * https://raw.githubusercontent.com/hzyj377/tjupt-script/main/script/task.js#force-timeout=120000, tag=北洋园PT签到, enabled=true
 ```
 
 > **注意 QX 的远程脚本缓存**：QX 按 URL 缓存远程脚本，覆盖仓库文件后 `run_task` 可能仍执行旧副本。更新脚本后可给 URL 加版本参数强制刷新（如 `task.js?v=2`、`task.js?v=3`…），并在 QX 中重新保存配置。
@@ -42,9 +42,14 @@ tjupt.org, www.tjupt.org
 | `tjupt_cookie` | 登录 Cookie（抓取脚本自动写入，一般不用手填） |
 | `tjupt_username` | 用户名（Cookie 失效后自动重登用） |
 | `tjupt_password` | 密码 |
-| `tjupt_days` | 登录有效期天数，默认 7 |
-| `tjupt_totp_secret` | **推荐**：两步验证的 16 位 Base32 密钥，脚本自动计算 6 位验证码（RFC 6238 HMAC-SHA1） |
-| `tjupt_2fa_code` | 手动兜底：临时填写 6 位验证码（仅在未配置 `tjupt_totp_secret` 时生效，30 秒过期，过期后需重新填） |
+| `tjupt_days` | 登录有效期天数（1/7/14/30/90），默认 90 |
+| `tjupt_totp_secret` | 两步验证 Base32 密钥，脚本自动计算 6 位 TOTP（RFC 6238 HMAC-SHA1） |
+| `tjupt_2fa_code` | 手动兜底 6 位验证码（仅在未配置 `tjupt_totp_secret` 时生效） |
+| `tjupt_llm_key` | **自动签到必填**：视觉模型 API Key（默认适配智谱免费 `glm-4.6v-flash`） |
+| `tjupt_llm_url` | 视觉模型 OpenAI 兼容接口地址，默认 `https://open.bigmodel.cn/api/paas/v4/chat/completions` |
+| `tjupt_llm_model` | 视觉模型名，默认 `glm-4.6v-flash` |
+| `tjupt_llm_thinking` | `enabled` / `disabled`（仅智谱模型生效），默认 `disabled`（更快） |
+| `tjupt_auto_complement` | 可补签时是否自动补签：`true`（默认，补回漏签日保住连续记录）/ `false`（放弃补签重新开始） |
 | `tjupt_save_password` | 设为 `true` 时，`rewrite.js` 登录抓包顺手记录密码 |
 | `tjupt_cookie_time` / `tjupt_user` | 记录用 |
 
@@ -72,8 +77,9 @@ tjupt.org, www.tjupt.org
    - 两步验证：`POST /api/v2/auth/login/two-factor` body `{"challenge","code"}`。
    - 错误码示例：`invalid_credentials`（`error.details.remaining_attempts` 为剩余尝试次数，连续失败可能导致 IP 被限制，因此脚本对密码错误**不重试**）、`invalid_two_factor_code`。
 
-## 关于自动答题的边界
+## 自动答题实现原理（纯 QX 内运行，不依赖 Mac）
 
-- 每日签到是「看海报猜片名」，答错扣等额魔力值。
-- 实测海报图接口要求 Cookie 鉴权（无 Cookie 401），而 QX 的 `$task.fetch` 会把二进制响应按 UTF-8 解码成字符串（图片字节被替换为 `U+FFFD`，无法还原），因此**纯 QX 脚本无法把海报无损转成 base64 交给识图模型**；同时这也是站点防止脚本代答的设计意图。
-- 所以 `task.js` 只做：**登录保活 + 查询签到状态 + 提醒**，未签到时通知附跳转链接（`open-url` 指向 `https://www.tjupt.org/v2/attendance`），点击即可在浏览器作答，不会盲猜答案。
+- **取海报二进制**：`$task.fetch` 响应除字符串 `body` 外还包含 **`bodyBytes`** 原始字节数组（JPEG 图片可无损拿到字节），脚本用纯 JS 转 base64 组装 `data:image/jpeg;base64,...` 发给多模态视觉模型。**全过程都在 QX 自己的 JS 引擎里完成，不需要 macOS、Node、Python 或任何本地服务**，同样适用于 iOS 上的 Quantumult X。
+- **识图与提交**：模型按提示词输出 JSON `{"index": N}`，脚本严格校验 `0 <= N < choices.length` 后才提交；解析失败或接口报错绝不盲猜提交。
+- **安全边界**：`tjupt_llm_key` 未配置时直接通知提醒（**不会调用出题接口浪费换题次数**）；`first` 状态按站点要求附带 `rules.pledge` 原文；密码错误（`invalid_credentials`）不盲目重登，避免触发 IP 限制；答错当天服务端已记为已签到（`correct: false`），脚本不会重复提交。
+- **超时**：建议任务 URL 带 `#force-timeout=120000`（QX 传给 `$environment.variables['force-timeout']`，脚本内部据此设安全上限，预留 5 秒收尾）。
